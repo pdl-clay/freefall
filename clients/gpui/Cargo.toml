@@ -7,10 +7,5 @@ version = "0.3.1"
 edition = "2024"
 
 [workspace.dependencies]
-gpui = "=0.2.2"
-
-# libc >= 0.2.192 removed the deprecated ENOATTR alias on Linux, which breaks
-# xattr 0.2.3 (pulled in by gpui 0.2.2 -> gpui_http_client -> zed-async-tar).
-[patch.crates-io]
-xattr = { path = "vendor-xattr" }
-gpui = { path = "vendor-gpui" }
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["wayland"] }

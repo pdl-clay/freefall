@@ -126,7 +126,7 @@ impl Palette {
     }
 
     /// GPUI two-stop linear gradient approximating `Theme.Gradient.body(for:)`.
-    /// (GPUI 0.2.2 `linear_gradient` accepts two color stops; angle 135° matches
+    /// (GPUI 0.3.0 `linear_gradient` accepts two color stops; angle 135° matches
     /// SwiftUI `.topLeading -> .bottomTrailing`.)
     pub fn state_gradient(&self, state: BuddyState) -> Background {
         let [from, _mid, to] = self.state_gradient_colors(state);

@@ -3,8 +3,8 @@
 //! matching exact macOS metrics from `BuddyViews.swift`.
 
 use gpui::{
-    BoxShadow, Div, FontWeight, IntoElement, ParentElement, PathBuilder, Pixels, Styled, canvas,
-    div, hsla, point, px, rgb, rgba,
+    BoxShadow, Div, FontWeight, IntoElement, LineCap, LineJoin, ParentElement, PathBuilder,
+    PathStyle, Pixels, StrokeOptions, Styled, canvas, div, hsla, point, px, rgb, rgba,
 };
 
 use crate::theme::{BuddyState, Palette, buddy, radius, space, typography};
@@ -62,13 +62,13 @@ impl BubbleState {
         self.text.chars().take(count.min(total_chars)).collect()
     }
 
-    /// Opacity combining `fadeIn = 0.15s` and `fadeOut = 0.80s`.
+    /// Opacity combining `fadeIn = 0.15s` and `fadeOut = BUBBLE_FADE_OUT_SECS` (`0.35s`).
     pub fn opacity(&self) -> f32 {
         let fade_in = (self.elapsed_secs / 0.15).clamp(0.0, 1.0);
         let fade_out = match self.lifetime_secs {
             Some(total) => {
                 let remaining = (total - self.elapsed_secs).max(0.0);
-                (remaining / 0.80).clamp(0.0, 1.0)
+                (remaining / buddy::BUBBLE_FADE_OUT_SECS).clamp(0.0, 1.0)
             }
             None => 1.0,
         };
@@ -84,7 +84,7 @@ pub fn render_drop(
     breath: f32,
 ) -> impl IntoElement {
     let glow = palette.state_glow(state);
-    let [_c_hi, c_mid, c_deep] = palette.state_gradient_colors(state);
+    let [c_hi, c_mid, c_deep] = palette.state_gradient_colors(state);
     let stroke_white = rgba(0xFFFFFFF2);
     let highlight = rgba(0xFFFFFF59); // white@0.35
     let scale = 1.0 + 0.035 * breath;
@@ -99,9 +99,18 @@ pub fn render_drop(
     let drop_canvas = canvas(
         move |_bounds, _window, _cx| (),
         move |bounds, _, window, _cx| {
-            let k = (f32::from(bounds.size.width) / buddy::SIZE) * scale;
-            let ox = f32::from(bounds.origin.x) + (f32::from(bounds.size.width) - buddy::SIZE * k) * 0.5;
-            let oy = f32::from(bounds.origin.y) + (f32::from(bounds.size.height) - buddy::SIZE * k) * 0.5 + bob;
+            // Breath transform centered around (16/28, 16/28)
+            let base_k = f32::from(bounds.size.width) / buddy::SIZE;
+            let k = base_k * scale;
+            let anchor_x = 16.0_f32 / buddy::SIZE;
+            let anchor_y = 16.0_f32 / buddy::SIZE;
+            let ox = f32::from(bounds.origin.x)
+                + f32::from(bounds.size.width) * anchor_x
+                - 16.0 * k;
+            let oy = f32::from(bounds.origin.y)
+                + f32::from(bounds.size.height) * anchor_y
+                - 16.0 * k
+                + bob;
             let pt = |x: f32, y: f32| point(px(ox + x * k), px(oy + y * k));
 
             let build_drop_points = || -> Vec<gpui::Point<Pixels>> {
@@ -124,32 +133,64 @@ pub fn render_drop(
                 pts
             };
 
+            let round_stroke = |width: f32| {
+                PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: width,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Default::default()
+                }))
+            };
+
             let pts = build_drop_points();
 
-            // Outer soft glow pass matching BuddyView.glow
-            let mut glow_builder = PathBuilder::stroke(px(glow_w * 0.65 * k));
-            glow_builder.add_polygon(&pts, true);
-            if let Ok(path) = glow_builder.build() {
+            // Soft outer glow shadow layers (stacked translucent halo) matching BuddyView.glow
+            let mut outer_halo = round_stroke(glow_w * 1.15 * k);
+            outer_halo.add_polygon(&pts, true);
+            if let Ok(path) = outer_halo.build() {
+                window.paint_path(path, glow.opacity(glow_opacity * 0.28));
+            }
+            let mut inner_glow = round_stroke(glow_w * 0.65 * k);
+            inner_glow.add_polygon(&pts, true);
+            if let Ok(path) = inner_glow.build() {
                 window.paint_path(path, glow.opacity(glow_opacity * 0.55));
             }
 
-            // Filled drop body
+            // Filled drop body base
             let mut fill_builder = PathBuilder::fill();
             fill_builder.add_polygon(&pts, true);
             if let Ok(path) = fill_builder.build() {
                 window.paint_path(path, c_mid);
             }
 
-            let mut deep_builder = PathBuilder::fill();
-            let deep_pts: Vec<_> = (0..=16)
+            // Richer shaded appearance: top-leading highlight wash + bottom-trailing deep shade
+            let mut hi_builder = PathBuilder::fill();
+            let hi_pts: Vec<_> = (0..=18)
                 .map(|i| {
-                    let a = (i as f32 / 16.0) * std::f32::consts::PI - 0.15;
-                    pt(16.0 + 7.2 * a.cos(), 17.5 + 6.5 * a.sin())
+                    let a = (i as f32 / 18.0) * std::f32::consts::TAU;
+                    let lx = 6.2 * a.cos();
+                    let ly = 5.0 * a.sin();
+                    let ang = -std::f32::consts::FRAC_PI_4;
+                    let rx = lx * ang.cos() - ly * ang.sin();
+                    let ry = lx * ang.sin() + ly * ang.cos();
+                    pt(13.2 + rx, 13.0 + ry)
+                })
+                .collect();
+            hi_builder.add_polygon(&hi_pts, true);
+            if let Ok(path) = hi_builder.build() {
+                window.paint_path(path, c_hi.opacity(0.45));
+            }
+
+            let mut deep_builder = PathBuilder::fill();
+            let deep_pts: Vec<_> = (0..=18)
+                .map(|i| {
+                    let a = (i as f32 / 18.0) * std::f32::consts::PI - 0.35;
+                    pt(16.6 + 7.2 * a.cos(), 17.6 + 6.4 * a.sin())
                 })
                 .collect();
             deep_builder.add_polygon(&deep_pts, true);
             if let Ok(path) = deep_builder.build() {
-                window.paint_path(path, c_deep.opacity(0.45));
+                window.paint_path(path, c_deep.opacity(0.55));
             }
 
             // Specular highlight ellipse 9x6 rotated -45° at (12.5, 12.5), white@0.35
@@ -171,45 +212,45 @@ pub fn render_drop(
             }
 
             // White crisp border stroke 1.6pt
-            let mut border = PathBuilder::stroke(px(1.6 * k));
+            let mut border = round_stroke(1.6 * k);
             border.add_polygon(&pts, true);
             if let Ok(path) = border.build() {
                 window.paint_path(path, stroke_white);
             }
 
-            // Inner state glyph (paused/waiting: two 2.2x7 bars, error: "!", done: check)
+            // Inner state glyph aligned cleanly at (16, 16) with rounded caps
             match state {
                 BuddyState::Paused | BuddyState::Waiting => {
-                    for bar_x in [13.2_f32, 16.8_f32] {
-                        let mut b = PathBuilder::stroke(px(2.2 * k));
-                        b.move_to(pt(bar_x, 12.5));
-                        b.line_to(pt(bar_x, 19.5));
+                    for bar_x in [13.8_f32, 18.2_f32] {
+                        let mut b = round_stroke(2.2 * k);
+                        b.move_to(pt(bar_x, 13.4));
+                        b.line_to(pt(bar_x, 18.6));
                         if let Ok(p) = b.build() {
                             window.paint_path(p, rgb(0xFFFFFF));
                         }
                     }
                 }
                 BuddyState::Done => {
-                    let mut b = PathBuilder::stroke(px(2.0 * k));
-                    b.move_to(pt(12.2, 16.2));
-                    b.line_to(pt(14.9, 19.0));
-                    b.line_to(pt(19.8, 13.4));
+                    let mut b = round_stroke(2.0 * k);
+                    b.move_to(pt(12.4, 16.1));
+                    b.line_to(pt(14.9, 18.7));
+                    b.line_to(pt(19.6, 13.3));
                     if let Ok(p) = b.build() {
                         window.paint_path(p, rgb(0xFFFFFF));
                     }
                 }
                 BuddyState::Error => {
-                    let mut stem = PathBuilder::stroke(px(2.1 * k));
-                    stem.move_to(pt(16.0, 12.2));
-                    stem.line_to(pt(16.0, 16.8));
+                    let mut stem = round_stroke(2.1 * k);
+                    stem.move_to(pt(16.0, 12.4));
+                    stem.line_to(pt(16.0, 16.2));
                     if let Ok(p) = stem.build() {
                         window.paint_path(p, rgb(0xFFFFFF));
                     }
                     let mut dot = PathBuilder::fill();
-                    let dpts: Vec<_> = (0..=8)
+                    let dpts: Vec<_> = (0..=10)
                         .map(|i| {
-                            let a = (i as f32 / 8.0) * std::f32::consts::TAU;
-                            pt(16.0 + 1.2 * a.cos(), 19.4 + 1.2 * a.sin())
+                            let a = (i as f32 / 10.0) * std::f32::consts::TAU;
+                            pt(16.0 + 1.2 * a.cos(), 19.2 + 1.2 * a.sin())
                         })
                         .collect();
                     dot.add_polygon(&dpts, true);
@@ -237,7 +278,17 @@ pub fn render_drop(
 /// Floating LabelPill: height 26pt, capsule, padding 10 left / 4 right,
 /// 6×6 state dot, 18×18 stop circle (`ink@0.10`) with 7×7 rounded rect (`r=1.5`).
 pub fn render_label_pill(state: BuddyState, palette: &Palette) -> Div {
-    let dot_color = palette.state_dot(state);
+    render_label_pill_with_breath(state, palette, 0.0)
+}
+
+/// Floating LabelPill with `breath`-modulated dot pulse when `Listening`.
+pub fn render_label_pill_with_breath(state: BuddyState, palette: &Palette, breath: f32) -> Div {
+    let dot_opacity = if state == BuddyState::Listening {
+        0.45 + 0.55 * (0.5 + 0.5 * (breath * std::f32::consts::TAU).sin())
+    } else {
+        1.0
+    };
+    let dot_color = palette.state_dot(state).opacity(dot_opacity);
     let label = if state.word().is_empty() {
         "Ready"
     } else {
@@ -249,7 +300,7 @@ pub fn render_label_pill(state: BuddyState, palette: &Palette) -> Div {
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(space::S6))
+        .gap(px(7.0))
         .pl(px(10.0))
         .pr(px(4.0))
         .rounded_full()
@@ -262,12 +313,14 @@ pub fn render_label_pill(state: BuddyState, palette: &Palette) -> Div {
                 offset: point(px(0.0), px(6.0)),
                 blur_radius: px(9.0),
                 spread_radius: px(0.0),
+                inset: false,
             },
             BoxShadow {
                 color: hsla(0.0, 0.0, 0.0, 0.10),
                 offset: point(px(0.0), px(1.0)),
                 blur_radius: px(1.0),
                 spread_radius: px(0.0),
+                inset: false,
             },
         ])
         .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
@@ -298,10 +351,14 @@ pub fn render_label_pill(state: BuddyState, palette: &Palette) -> Div {
 }
 
 /// Companion SpeechBubble: max text width 216pt, 13.5pt medium, radius 14pt,
-/// type-on 22 ms/char capped 0.9 s, fadeIn 0.15 s / fadeOut 0.80 s.
+/// type-on 22 ms/char capped 0.9 s, fadeIn 0.15 s / fadeOut 0.35 s,
+/// padding `py(9)` `pl(20)` `pr(12)`, `ink2` transcript, curved left tail.
 pub fn render_bubble(bubble: &BubbleState, palette: &Palette, show_cursor: bool) -> Div {
     let opacity = bubble.opacity();
     let visible = bubble.visible_text();
+    let lift_y = -4.0 * (1.0 - opacity);
+    let tail_fill = palette.material_tint.opacity(opacity);
+    let tail_border = palette.hairline.opacity(opacity);
 
     let mut content = div()
         .flex()
@@ -313,7 +370,7 @@ pub fn render_bubble(bubble: &BubbleState, palette: &Palette, show_cursor: bool)
                 .max_w(px(216.0))
                 .text_size(px(typography::BUBBLE))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.ink.opacity(opacity))
+                .text_color(palette.ink2.opacity(opacity))
                 .line_height(px(19.0))
                 .child(visible),
         );
@@ -328,10 +385,64 @@ pub fn render_bubble(bubble: &BubbleState, palette: &Palette, show_cursor: bool)
         );
     }
 
+    let tail = canvas(
+        move |_bounds, _window, _cx| (),
+        move |bounds, _, window, _cx| {
+            let x = f32::from(bounds.origin.x);
+            let y = f32::from(bounds.origin.y);
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+
+            // Curved speech bubble tail pointing left toward the Drop
+            let mut fill = PathBuilder::fill();
+            fill.move_to(point(px(x + w), px(y)));
+            fill.curve_to(
+                point(px(x), px(y + h * 0.50)),
+                point(px(x + w * 0.35), px(y + h * 0.20)),
+            );
+            fill.curve_to(
+                point(px(x + w), px(y + h)),
+                point(px(x + w * 0.35), px(y + h * 0.80)),
+            );
+            fill.close();
+            if let Ok(p) = fill.build() {
+                window.paint_path(p, tail_fill);
+            }
+
+            let mut edge = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                line_width: 1.0,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Default::default()
+            }));
+            edge.move_to(point(px(x + w), px(y)));
+            edge.curve_to(
+                point(px(x), px(y + h * 0.50)),
+                point(px(x + w * 0.35), px(y + h * 0.20)),
+            );
+            edge.curve_to(
+                point(px(x + w), px(y + h)),
+                point(px(x + w * 0.35), px(y + h * 0.80)),
+            );
+            if let Ok(p) = edge.build() {
+                window.paint_path(p, tail_border);
+            }
+        },
+    )
+    .absolute()
+    .left(px(-7.0))
+    .top(px(12.0))
+    .w(px(8.0))
+    .h(px(12.0));
+
     div()
+        .relative()
+        .top(px(lift_y))
         .max_w(px(244.0))
-        .px(px(space::POPOVER_PADDING))
-        .py(px(10.0))
+        .pt(px(9.0))
+        .pb(px(9.0))
+        .pl(px(20.0))
+        .pr(px(12.0))
         .rounded(px(radius::BUBBLE))
         .bg(palette.material_tint.opacity(opacity))
         .border_1()
@@ -342,14 +453,17 @@ pub fn render_bubble(bubble: &BubbleState, palette: &Palette, show_cursor: bool)
                 offset: point(px(0.0), px(6.0)),
                 blur_radius: px(9.0),
                 spread_radius: px(0.0),
+                inset: false,
             },
             BoxShadow {
                 color: hsla(0.0, 0.0, 0.0, 0.10 * opacity),
                 offset: point(px(0.0), px(1.0)),
                 blur_radius: px(1.0),
                 spread_radius: px(0.0),
+                inset: false,
             },
         ])
+        .child(tail)
         .child(content)
 }
 
@@ -360,20 +474,23 @@ pub fn render_companion(
     palette: &Palette,
     breath: f32,
 ) -> Div {
+    let mut badge_col = div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(space::S6))
+        .child(render_drop(state, palette, buddy::SIZE, breath));
+
+    if state != BuddyState::Idle {
+        badge_col = badge_col.child(render_label_pill_with_breath(state, palette, breath));
+    }
+
     let mut row = div()
         .flex()
         .flex_row()
         .items_start()
         .gap(px(space::S12))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(space::S6))
-                .child(render_drop(state, palette, buddy::SIZE, breath))
-                .child(render_label_pill(state, palette)),
-        );
+        .child(badge_col);
 
     if let Some(b) = bubble {
         let cursor_on = state == BuddyState::Listening && ((b.elapsed_secs * 2.0) as i32 % 2 == 0);

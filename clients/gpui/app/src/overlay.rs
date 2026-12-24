@@ -12,8 +12,9 @@
 //! - `AnswerCard`: `380x420pt` max, header `"Freefall"` + `Copy`/`Close` `22pt` capsule buttons, `surfaceSunken` code blocks `r=6`.
 
 use gpui::{
-    BoxShadow, Div, FontWeight, Hsla, InteractiveElement, ParentElement, PathBuilder, Pixels,
-    Point, StatefulInteractiveElement, Styled, canvas, div, hsla, point, px, rgb, rgba,
+    BoxShadow, ClipboardItem, Div, FontWeight, Hsla, InteractiveElement, ParentElement,
+    PathBuilder, Pixels, Point, StatefulInteractiveElement, Styled, canvas, div, hsla, point, px,
+    rgb, rgba,
 };
 
 use crate::theme::{Palette, radius, space, typography};
@@ -253,7 +254,7 @@ pub fn demo_scene(palette: &Palette) -> Vec<OverlayShape> {
         // AnswerCard (380x420 max, header "Freefall" + Copy/Close 22pt capsules, code block r=6)
         OverlayShape::Answer {
             id: 1,
-            body: "This 380×420 Answer card demonstrates Freefall's floating answer surface on Linux with GPUI 0.2.2.\n\n• Click Close or the card itself to dismiss.\n• Press Esc once to deny the Confirm Pill or clear drawings.\n• Press Esc twice quickly to quit.".to_string(),
+            body: "This 380×420 Answer card demonstrates Freefall's floating answer surface on Linux with GPUI 0.3.0.\n\n• Click Close or the card itself to dismiss.\n• Press Esc once to deny the Confirm Pill or clear drawings.\n• Press Esc twice quickly to quit.".to_string(),
             code: Some("cargo run -p freefall-gpui-app".to_string()),
             x: 780.0,
             y: 92.0,
@@ -263,7 +264,7 @@ pub fn demo_scene(palette: &Palette) -> Vec<OverlayShape> {
 
 fn rounded_rect_points(x: f32, y: f32, w: f32, h: f32, r: f32) -> Vec<Point<Pixels>> {
     let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
-    let mut pts = Vec::with_capacity(28);
+    let mut pts = Vec::with_capacity(29);
     let corners = [
         (x + w - r, y + r, -std::f32::consts::FRAC_PI_2, 0.0),
         (x + w - r, y + h - r, 0.0, std::f32::consts::FRAC_PI_2),
@@ -282,6 +283,9 @@ fn rounded_rect_points(x: f32, y: f32, w: f32, h: f32, r: f32) -> Vec<Point<Pixe
             pts.push(point(px(cx + r * a.cos()), px(cy + r * a.sin())));
         }
     }
+    if let Some(&first) = pts.first() {
+        pts.push(first);
+    }
     pts
 }
 
@@ -292,6 +296,130 @@ fn ellipse_points(cx: f32, cy: f32, rx: f32, ry: f32, segs: usize) -> Vec<Point<
             point(px(cx + rx * a.cos()), px(cy + ry * a.sin()))
         })
         .collect()
+}
+
+fn quadratic_points(
+    p0: Point<Pixels>,
+    ctrl: Point<Pixels>,
+    p2: Point<Pixels>,
+    segs: usize,
+) -> Vec<Point<Pixels>> {
+    let (x0, y0) = (f32::from(p0.x), f32::from(p0.y));
+    let (cx, cy) = (f32::from(ctrl.x), f32::from(ctrl.y));
+    let (x2, y2) = (f32::from(p2.x), f32::from(p2.y));
+    (0..=segs)
+        .map(|i| {
+            let t = i as f32 / segs as f32;
+            let mt = 1.0 - t;
+            let x = mt * mt * x0 + 2.0 * mt * t * cx + t * t * x2;
+            let y = mt * mt * y0 + 2.0 * mt * t * cy + t * t * y2;
+            point(px(x), px(y))
+        })
+        .collect()
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn ease_out_back(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    const C1: f32 = 1.70158;
+    const C3: f32 = C1 + 1.0;
+    1.0 + C3 * (t - 1.0).powi(3) + C1 * (t - 1.0).powi(2)
+}
+
+const SHAPE_STAGGER_SECS: f32 = 0.08;
+const SHAPE_MAX_STAGGER_SECS: f32 = 0.65;
+
+/// Total duration (seconds) until every shape in a batch finishes its draw-on animation.
+pub fn shapes_anim_duration(count: usize) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    let last_delay = ((count - 1) as f32 * SHAPE_STAGGER_SECS).min(SHAPE_MAX_STAGGER_SECS);
+    last_delay + 0.50
+}
+
+fn shape_progress(index: usize, elapsed_secs: f32, duration: f32) -> f32 {
+    let delay = (index as f32 * SHAPE_STAGGER_SECS).min(SHAPE_MAX_STAGGER_SECS);
+    ((elapsed_secs - delay) / duration).clamp(0.0, 1.0)
+}
+
+/// Slice a polyline to the first `progress` fraction (0.0..=1.0) of its total arc length.
+/// Returns the sliced points and, while actively drawing, the moving tip position.
+fn slice_polyline(
+    pts: &[Point<Pixels>],
+    progress: f32,
+) -> (Vec<Point<Pixels>>, Option<Point<Pixels>>) {
+    let p = progress.clamp(0.0, 1.0);
+    if pts.len() < 2 || p <= 0.0 {
+        return (Vec::new(), None);
+    }
+    if p >= 1.0 {
+        return (pts.to_vec(), None);
+    }
+
+    let mut total = 0.0_f32;
+    let mut seg_lens = Vec::with_capacity(pts.len() - 1);
+    for w in pts.windows(2) {
+        let dx = f32::from(w[1].x) - f32::from(w[0].x);
+        let dy = f32::from(w[1].y) - f32::from(w[0].y);
+        let len = (dx * dx + dy * dy).sqrt();
+        seg_lens.push(len);
+        total += len;
+    }
+    if total <= 0.001 {
+        return (pts.to_vec(), None);
+    }
+
+    let target = total * p;
+    let mut accum = 0.0_f32;
+    let mut out = Vec::with_capacity(pts.len() + 1);
+    out.push(pts[0]);
+
+    for (i, &seg) in seg_lens.iter().enumerate() {
+        let a = pts[i];
+        let b = pts[i + 1];
+        if accum + seg >= target {
+            let local_t = if seg > 0.0001 {
+                ((target - accum) / seg).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let tip = point(
+                px(f32::from(a.x) + (f32::from(b.x) - f32::from(a.x)) * local_t),
+                px(f32::from(a.y) + (f32::from(b.y) - f32::from(a.y)) * local_t),
+            );
+            out.push(tip);
+            return (out, Some(tip));
+        }
+        out.push(b);
+        accum += seg;
+    }
+
+    (out, None)
+}
+
+/// Paint a small glowing drawing-tip spark while a stroke is actively animating.
+fn paint_draw_tip(window: &mut gpui::Window, tip: Point<Pixels>, color: Hsla, width: f32) {
+    let cx = f32::from(tip.x);
+    let cy = f32::from(tip.y);
+    let halo_r = (width * 1.45).max(4.5);
+    let core_r = (width * 0.65).max(2.2);
+
+    let mut halo = PathBuilder::fill();
+    halo.add_polygon(&ellipse_points(cx, cy, halo_r, halo_r, 12), true);
+    if let Ok(path) = halo.build() {
+        window.paint_path(path, color.opacity(0.65));
+    }
+
+    let mut core = PathBuilder::fill();
+    core.add_polygon(&ellipse_points(cx, cy, core_r, core_r, 10), true);
+    if let Ok(path) = core.build() {
+        window.paint_path(path, hsla(0.0, 0.0, 1.0, 0.95));
+    }
 }
 
 /// Draw a 3-pass Freefall stroke matching `DrawLayer.swift`:
@@ -305,6 +433,9 @@ fn paint_three_pass_polygon(
     color: Hsla,
     width: f32,
 ) {
+    if pts.len() < 2 {
+        return;
+    }
     let mut glow = PathBuilder::stroke(px(width + 5.0));
     glow.add_polygon(pts, closed);
     if let Ok(path) = glow.build() {
@@ -324,9 +455,10 @@ fn paint_three_pass_polygon(
     }
 }
 
-/// Render the full overlay canvas plus positioned rich UI primitives.
+/// Render the full overlay canvas plus positioned rich UI primitives with draw-on animations.
 pub fn render_overlay(
     shapes: &[OverlayShape],
+    elapsed_secs: f32,
     palette: &Palette,
     on_dismiss_answer: impl Fn(usize, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
 ) -> Div {
@@ -339,7 +471,7 @@ pub fn render_overlay(
             let oy = f32::from(bounds.origin.y);
             let shift = |x: f32, y: f32| point(px(ox + x), px(oy + y));
 
-            for shape in &vector_shapes {
+            for (idx, shape) in vector_shapes.iter().enumerate() {
                 match shape {
                     OverlayShape::Box {
                         x,
@@ -350,17 +482,28 @@ pub fn render_overlay(
                         stroke_width,
                         highlight,
                     } => {
+                        let p = ease_out_cubic(shape_progress(idx, elapsed_secs, 0.42));
+                        if p <= 0.001 {
+                            continue;
+                        }
                         let r = w.min(*h) / 3.0;
                         let r = r.min(8.0);
                         let pts = rounded_rect_points(ox + *x, oy + *y, *w, *h, r);
                         if *highlight {
-                            let mut fill = PathBuilder::fill();
-                            fill.add_polygon(&pts, true);
-                            if let Ok(path) = fill.build() {
-                                window.paint_path(path, color.opacity(0.08));
+                            let fill_k = ((p - 0.30) / 0.70).clamp(0.0, 1.0);
+                            if fill_k > 0.0 {
+                                let mut fill = PathBuilder::fill();
+                                fill.add_polygon(&pts, true);
+                                if let Ok(path) = fill.build() {
+                                    window.paint_path(path, color.opacity(0.08 * fill_k));
+                                }
                             }
                         }
-                        paint_three_pass_polygon(window, &pts, true, *color, *stroke_width);
+                        let (sliced, tip) = slice_polyline(&pts, p);
+                        paint_three_pass_polygon(window, &sliced, p >= 1.0, *color, *stroke_width);
+                        if let Some(tip_pt) = tip {
+                            paint_draw_tip(window, tip_pt, *color, *stroke_width);
+                        }
                     }
                     OverlayShape::Circle {
                         cx,
@@ -369,8 +512,16 @@ pub fn render_overlay(
                         color,
                         stroke_width,
                     } => {
-                        let pts = ellipse_points(ox + *cx, oy + *cy, *r, *r, 40);
-                        paint_three_pass_polygon(window, &pts, true, *color, *stroke_width);
+                        let p = ease_out_cubic(shape_progress(idx, elapsed_secs, 0.40));
+                        if p <= 0.001 {
+                            continue;
+                        }
+                        let pts = ellipse_points(ox + *cx, oy + *cy, *r, *r, 44);
+                        let (sliced, tip) = slice_polyline(&pts, p);
+                        paint_three_pass_polygon(window, &sliced, p >= 1.0, *color, *stroke_width);
+                        if let Some(tip_pt) = tip {
+                            paint_draw_tip(window, tip_pt, *color, *stroke_width);
+                        }
                     }
                     OverlayShape::Ellipse {
                         cx,
@@ -380,8 +531,16 @@ pub fn render_overlay(
                         color,
                         stroke_width,
                     } => {
-                        let pts = ellipse_points(ox + *cx, oy + *cy, *rx, *ry, 44);
-                        paint_three_pass_polygon(window, &pts, true, *color, *stroke_width);
+                        let p = ease_out_cubic(shape_progress(idx, elapsed_secs, 0.40));
+                        if p <= 0.001 {
+                            continue;
+                        }
+                        let pts = ellipse_points(ox + *cx, oy + *cy, *rx, *ry, 48);
+                        let (sliced, tip) = slice_polyline(&pts, p);
+                        paint_three_pass_polygon(window, &sliced, p >= 1.0, *color, *stroke_width);
+                        if let Some(tip_pt) = tip {
+                            paint_draw_tip(window, tip_pt, *color, *stroke_width);
+                        }
                     }
                     OverlayShape::Line {
                         x1,
@@ -391,8 +550,16 @@ pub fn render_overlay(
                         color,
                         stroke_width,
                     } => {
+                        let p = ease_out_cubic(shape_progress(idx, elapsed_secs, 0.28));
+                        if p <= 0.001 {
+                            continue;
+                        }
                         let pts = [shift(*x1, *y1), shift(*x2, *y2)];
-                        paint_three_pass_polygon(window, &pts, false, *color, *stroke_width);
+                        let (sliced, tip) = slice_polyline(&pts, p);
+                        paint_three_pass_polygon(window, &sliced, false, *color, *stroke_width);
+                        if let Some(tip_pt) = tip {
+                            paint_draw_tip(window, tip_pt, *color, *stroke_width);
+                        }
                     }
                     OverlayShape::Arrow {
                         x1,
@@ -403,56 +570,57 @@ pub fn render_overlay(
                         color,
                         stroke_width,
                     } => {
-                        let build_shaft = |w: f32| {
-                            let mut b = PathBuilder::stroke(px(w));
-                            b.move_to(shift(*x1, *y1));
-                            if let Some((cx, cy)) = ctrl {
-                                b.curve_to(shift(*x2, *y2), shift(*cx, *cy));
-                            } else {
-                                b.line_to(shift(*x2, *y2));
-                            }
-                            b.build()
+                        let p = ease_out_cubic(shape_progress(idx, elapsed_secs, 0.38));
+                        if p <= 0.001 {
+                            continue;
+                        }
+                        let shaft_pts = if let Some((cx, cy)) = ctrl {
+                            quadratic_points(shift(*x1, *y1), shift(*cx, *cy), shift(*x2, *y2), 28)
+                        } else {
+                            vec![shift(*x1, *y1), shift(*x2, *y2)]
                         };
-                        if let Ok(p) = build_shaft(*stroke_width + 5.0) {
-                            window.paint_path(p, color.opacity(0.55 * 0.45));
-                        }
-                        if let Ok(p) = build_shaft(*stroke_width + 2.5) {
-                            window.paint_path(p, hsla(0.0, 0.0, 0.0, 0.28));
-                        }
-                        if let Ok(p) = build_shaft(*stroke_width) {
-                            window.paint_path(p, *color);
+                        let (sliced, tip) = slice_polyline(&shaft_pts, p);
+                        paint_three_pass_polygon(window, &sliced, false, *color, *stroke_width);
+                        if let Some(tip_pt) = tip {
+                            if p < 0.78 {
+                                paint_draw_tip(window, tip_pt, *color, *stroke_width);
+                            }
                         }
 
-                        // Arrowhead: size `11 + w * 1.6`, halo `black@0.28` `2.5pt` + filled `color`
-                        let (tx, ty) = if let Some((cx, cy)) = ctrl {
-                            (*x2 - *cx, *y2 - *cy)
-                        } else {
-                            (*x2 - *x1, *y2 - *y1)
-                        };
-                        let len = (tx * tx + ty * ty).sqrt().max(0.001);
-                        let ux = tx / len;
-                        let uy = ty / len;
-                        let head_len = 11.0 + *stroke_width * 1.6;
-                        let head_w = head_len * 0.45;
-                        let tip = shift(*x2, *y2);
-                        let p1 = shift(
-                            *x2 - ux * head_len - uy * head_w,
-                            *y2 - uy * head_len + ux * head_w,
-                        );
-                        let p2 = shift(
-                            *x2 - ux * head_len + uy * head_w,
-                            *y2 - uy * head_len - ux * head_w,
-                        );
-                        let head_pts = [tip, p1, p2];
-                        let mut halo = PathBuilder::stroke(px(2.5));
-                        halo.add_polygon(&head_pts, true);
-                        if let Ok(p) = halo.build() {
-                            window.paint_path(p, hsla(0.0, 0.0, 0.0, 0.28));
-                        }
-                        let mut head = PathBuilder::fill();
-                        head.add_polygon(&head_pts, true);
-                        if let Ok(p) = head.build() {
-                            window.paint_path(p, *color);
+                        // Arrowhead pops in smoothly as the shaft approaches the tip.
+                        let head_t = ((p - 0.70) / 0.30).clamp(0.0, 1.0);
+                        if head_t > 0.01 {
+                            let head_scale = ease_out_back(head_t).max(0.01);
+                            let (tx, ty) = if let Some((cx, cy)) = ctrl {
+                                (*x2 - *cx, *y2 - *cy)
+                            } else {
+                                (*x2 - *x1, *y2 - *y1)
+                            };
+                            let len = (tx * tx + ty * ty).sqrt().max(0.001);
+                            let ux = tx / len;
+                            let uy = ty / len;
+                            let head_len = (11.0 + *stroke_width * 1.6) * head_scale;
+                            let head_w = head_len * 0.45;
+                            let tip_pt = shift(*x2, *y2);
+                            let p1 = shift(
+                                *x2 - ux * head_len - uy * head_w,
+                                *y2 - uy * head_len + ux * head_w,
+                            );
+                            let p2 = shift(
+                                *x2 - ux * head_len + uy * head_w,
+                                *y2 - uy * head_len - ux * head_w,
+                            );
+                            let head_pts = [tip_pt, p1, p2];
+                            let mut halo = PathBuilder::stroke(px(2.5));
+                            halo.add_polygon(&head_pts, true);
+                            if let Ok(path) = halo.build() {
+                                window.paint_path(path, hsla(0.0, 0.0, 0.0, 0.28 * head_t));
+                            }
+                            let mut head = PathBuilder::fill();
+                            head.add_polygon(&head_pts, true);
+                            if let Ok(path) = head.build() {
+                                window.paint_path(path, color.opacity(head_t));
+                            }
                         }
                     }
                     OverlayShape::Stroke {
@@ -465,9 +633,17 @@ pub fn render_overlay(
                         color,
                         stroke_width,
                     } => {
+                        let p = ease_out_cubic(shape_progress(idx, elapsed_secs, 0.45));
+                        if p <= 0.001 {
+                            continue;
+                        }
                         if points.len() >= 2 {
                             let pts: Vec<_> = points.iter().map(|(x, y)| shift(*x, *y)).collect();
-                            paint_three_pass_polygon(window, &pts, false, *color, *stroke_width);
+                            let (sliced, tip) = slice_polyline(&pts, p);
+                            paint_three_pass_polygon(window, &sliced, false, *color, *stroke_width);
+                            if let Some(tip_pt) = tip {
+                                paint_draw_tip(window, tip_pt, *color, *stroke_width);
+                            }
                         }
                     }
                     OverlayShape::Marker {
@@ -475,15 +651,23 @@ pub fn render_overlay(
                         color,
                         stroke_width,
                     } => {
+                        let p = ease_out_cubic(shape_progress(idx, elapsed_secs, 0.38));
+                        if p <= 0.001 {
+                            continue;
+                        }
                         // Single pass `color@0.38`, width `16pt`
                         if points.len() >= 2 {
-                            let mut b = PathBuilder::stroke(px(*stroke_width));
-                            b.move_to(shift(points[0].0, points[0].1));
-                            for (px_i, py_i) in &points[1..] {
-                                b.line_to(shift(*px_i, *py_i));
-                            }
-                            if let Ok(path) = b.build() {
-                                window.paint_path(path, color.opacity(0.38));
+                            let pts: Vec<_> = points.iter().map(|(x, y)| shift(*x, *y)).collect();
+                            let (sliced, _tip) = slice_polyline(&pts, p);
+                            if sliced.len() >= 2 {
+                                let mut b = PathBuilder::stroke(px(*stroke_width));
+                                b.move_to(sliced[0]);
+                                for &pt in &sliced[1..] {
+                                    b.line_to(pt);
+                                }
+                                if let Ok(path) = b.build() {
+                                    window.paint_path(path, color.opacity(0.38));
+                                }
                             }
                         }
                     }
@@ -498,7 +682,7 @@ pub fn render_overlay(
 
     let mut root = div().relative().size_full().child(vector_layer);
 
-    for shape in shapes {
+    for (idx, shape) in shapes.iter().enumerate() {
         match shape {
             OverlayShape::Step {
                 number,
@@ -506,13 +690,21 @@ pub fn render_overlay(
                 y,
                 color,
             } => {
+                let raw = shape_progress(idx, elapsed_secs, 0.24);
+                if raw <= 0.001 {
+                    continue;
+                }
+                let p = ease_out_cubic(raw);
+                let scale = 0.55 + 0.45 * ease_out_back(raw);
+                let sz = 26.0 * scale;
                 root = root.child(
                     div()
                         .absolute()
-                        .left(px(*x))
-                        .top(px(*y))
-                        .w(px(26.0))
-                        .h(px(26.0))
+                        .left(px(*x - sz * 0.5))
+                        .top(px(*y - sz * 0.5))
+                        .w(px(sz))
+                        .h(px(sz))
+                        .opacity(p)
                         .rounded_full()
                         .bg(*color)
                         .border_2()
@@ -521,14 +713,15 @@ pub fn render_overlay(
                         .items_center()
                         .justify_center()
                         .shadow(vec![BoxShadow {
-                            color: hsla(0.0, 0.0, 0.0, 0.22),
+                            color: hsla(0.0, 0.0, 0.0, 0.30 * p),
                             offset: point(px(0.0), px(2.0)),
-                            blur_radius: px(6.0),
+                            blur_radius: px(4.0),
                             spread_radius: px(0.0),
+                            inset: false,
                         }])
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(px(13.0 * scale))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(0xFFFFFF))
                                 .child(number.to_string()),
@@ -536,11 +729,17 @@ pub fn render_overlay(
                 );
             }
             OverlayShape::Label { text, x, y, color } => {
+                let p = ease_out_cubic(shape_progress(idx, elapsed_secs, 0.26));
+                if p <= 0.001 {
+                    continue;
+                }
+                let dy = 6.0 * (1.0 - p);
                 root = root.child(
                     div()
                         .absolute()
                         .left(px(*x))
-                        .top(px(*y))
+                        .top(px(*y + dy))
+                        .opacity(p)
                         .min_h(px(22.0))
                         .flex()
                         .flex_row()
@@ -558,6 +757,7 @@ pub fn render_overlay(
                             offset: point(px(0.0), px(4.0)),
                             blur_radius: px(9.0),
                             spread_radius: px(0.0),
+                            inset: false,
                         }])
                         .child(
                             div()
@@ -586,11 +786,17 @@ pub fn render_overlay(
                 );
             }
             OverlayShape::Card { body, x, y, color } => {
+                let p = ease_out_cubic(shape_progress(idx, elapsed_secs, 0.30));
+                if p <= 0.001 {
+                    continue;
+                }
+                let dy = 10.0 * (1.0 - p);
                 root = root.child(
                     div()
                         .absolute()
                         .left(px(*x))
-                        .top(px(*y))
+                        .top(px(*y + dy))
+                        .opacity(p)
                         .w(px(260.0))
                         .flex()
                         .flex_row()
@@ -605,32 +811,71 @@ pub fn render_overlay(
                                 offset: point(px(0.0), px(6.0)),
                                 blur_radius: px(9.0),
                                 spread_radius: px(0.0),
+                                inset: false,
                             },
                             BoxShadow {
                                 color: hsla(0.0, 0.0, 0.0, 0.10),
                                 offset: point(px(0.0), px(1.0)),
                                 blur_radius: px(1.0),
                                 spread_radius: px(0.0),
+                                inset: false,
                             },
                         ])
-                        // 3pt left accent bar
-                        .child(div().w(px(3.0)).bg(*color))
+                        // 3pt left accent bar inset 4pt horizontally and 8pt vertically
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(4.0))
+                                .top(px(8.0))
+                                .bottom(px(8.0))
+                                .w(px(3.0))
+                                .rounded(px(2.0))
+                                .bg(*color),
+                        )
                         .child(
                             div()
                                 .flex_1()
-                                .p(px(space::S12))
+                                .min_w_0()
+                                .w_full()
+                                .px(px(14.0))
+                                .py(px(11.0))
                                 .flex()
                                 .flex_col()
                                 .gap(px(space::S4))
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette.ink2)
-                                        .child("Freefall"),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .w(px(11.0))
+                                                .h(px(11.0))
+                                                .rounded_full()
+                                                .bg(*color)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(7.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(0xFFFFFF))
+                                                        .child("F"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.ink2)
+                                                .child("Freefall"),
+                                        ),
                                 )
                                 .child(
                                     div()
+                                        .w_full()
                                         .text_size(px(12.5))
                                         .text_color(palette.ink)
                                         .line_height(px(18.0))
@@ -640,38 +885,66 @@ pub fn render_overlay(
                 );
             }
             OverlayShape::Text { text, x, y, color } => {
+                let p = ease_out_cubic(shape_progress(idx, elapsed_secs, 0.26));
+                if p <= 0.001 {
+                    continue;
+                }
+                let dy = 6.0 * (1.0 - p);
                 root = root.child(
                     div()
                         .absolute()
                         .left(px(*x))
-                        .top(px(*y))
+                        .top(px(*y + dy))
+                        .opacity(p)
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(space::S6))
                         .child(
                             div()
-                                .w(px(16.0))
-                                .h(px(16.0))
+                                .w(px(14.0))
+                                .h(px(14.0))
                                 .rounded_full()
                                 .bg(*color)
+                                .shadow(vec![BoxShadow {
+                                    color: hsla(0.0, 0.0, 0.0, 0.25),
+                                    offset: point(px(0.0), px(1.0)),
+                                    blur_radius: px(2.0),
+                                    spread_radius: px(0.0),
+                                    inset: false,
+                                }])
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::BOLD)
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::EXTRA_BOLD)
                                         .text_color(rgb(0xFFFFFF))
                                         .child("F"),
                                 ),
                         )
                         .child(
                             div()
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(*color)
-                                .child(text.clone()),
+                                .relative()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(0.0))
+                                        .top(px(1.0))
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(hsla(0.0, 0.0, 0.0, 0.35))
+                                        .child(text.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(*color)
+                                        .child(text.clone()),
+                                ),
                         ),
                 );
             }
@@ -682,20 +955,30 @@ pub fn render_overlay(
                 x,
                 y,
             } => {
+                let p = ease_out_cubic(shape_progress(idx, elapsed_secs, 0.32));
+                if p <= 0.001 {
+                    continue;
+                }
+                let dy = 12.0 * (1.0 - p);
                 let answer_id = *id;
                 let on_dismiss = on_dismiss_answer.clone();
                 let on_dismiss_close = on_dismiss_answer.clone();
+                let copy_text = match code {
+                    Some(snippet) => format!("{body}\n\n{snippet}"),
+                    None => body.clone(),
+                };
 
                 let mut card = div()
                     .id(("answer-card", answer_id))
                     .absolute()
                     .left(px(*x))
-                    .top(px(*y))
+                    .top(px(*y + dy))
+                    .opacity(p)
                     .max_w(px(380.0))
                     .w(px(380.0))
                     .max_h(px(420.0))
                     .p(px(space::S16))
-                    .rounded(px(radius::WINDOW))
+                    .rounded(px(radius::BUBBLE))
                     .bg(palette.material_tint)
                     .border_1()
                     .border_color(palette.hairline)
@@ -705,12 +988,14 @@ pub fn render_overlay(
                             offset: point(px(0.0), px(6.0)),
                             blur_radius: px(9.0),
                             spread_radius: px(0.0),
+                            inset: false,
                         },
                         BoxShadow {
                             color: hsla(0.0, 0.0, 0.0, 0.10),
                             offset: point(px(0.0), px(1.0)),
                             blur_radius: px(1.0),
                             spread_radius: px(0.0),
+                            inset: false,
                         },
                     ])
                     .flex()
@@ -725,10 +1010,34 @@ pub fn render_overlay(
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(typography::TITLE))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette.ink)
-                                    .child("Freefall"),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(space::S6))
+                                    .child(
+                                        div()
+                                            .w(px(12.0))
+                                            .h(px(12.0))
+                                            .rounded_full()
+                                            .bg(palette.canopy)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .text_size(px(8.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(0xFFFFFF))
+                                                    .child("F"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(typography::CAPTION))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.ink2)
+                                            .child("Freefall"),
+                                    ),
                             )
                             .child(
                                 div()
@@ -750,6 +1059,12 @@ pub fn render_overlay(
                                             .text_size(px(typography::CAPTION))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(palette.ink)
+                                            .on_click(move |_ev, _window, cx| {
+                                                cx.stop_propagation();
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_text.clone(),
+                                                ));
+                                            })
                                             .child("Copy"),
                                     )
                                     .child(
@@ -757,11 +1072,9 @@ pub fn render_overlay(
                                             .id(("answer-close", answer_id))
                                             .cursor_pointer()
                                             .h(px(22.0))
-                                            .px(px(10.0))
+                                            .px(px(8.0))
                                             .rounded_full()
-                                            .bg(palette.surface.opacity(0.95))
-                                            .border_1()
-                                            .border_color(palette.hairline_strong)
+                                            .bg(palette.ink.opacity(0.06))
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -772,13 +1085,14 @@ pub fn render_overlay(
                                                 cx.stop_propagation();
                                                 on_dismiss_close(answer_id, window, cx);
                                             })
-                                            .child("Close"),
+                                            .child("×"),
                                     ),
                             ),
                     )
-                    .child(div().w_full().h(px(0.5)).bg(palette.hairline))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(px(typography::BODY))
                             .text_color(palette.ink)
                             .line_height(px(20.0))
@@ -788,11 +1102,11 @@ pub fn render_overlay(
                 if let Some(snippet) = code {
                     card = card.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .p(px(space::S8))
                             .rounded(px(6.0))
                             .bg(palette.surface_sunken)
-                            .border_1()
-                            .border_color(palette.hairline)
                             .text_size(px(typography::MONO))
                             .text_color(palette.ink2)
                             .child(snippet.clone()),

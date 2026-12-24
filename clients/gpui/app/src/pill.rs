@@ -110,7 +110,7 @@ pub fn render_confirm_pill(
                 move |bounds, _, window, _cx| {
                     let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
                     let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
-                    let r = 9.0_f32;
+                    let r = 9.9_f32;
                     let segs = 32_usize;
 
                     // Full track ring
@@ -179,17 +179,22 @@ pub fn render_confirm_pill(
                 offset: point(px(0.0), px(6.0)),
                 blur_radius: px(9.0),
                 spread_radius: px(0.0),
+                inset: false,
             },
             BoxShadow {
                 color: hsla(0.0, 0.0, 0.0, 0.10),
                 offset: point(px(0.0), px(1.0)),
                 blur_radius: px(1.0),
                 spread_radius: px(0.0),
+                inset: false,
             },
         ])
         .child(ring)
         .child(
             div()
+                .min_w_0()
+                .whitespace_nowrap()
+                .truncate()
                 .text_size(px(typography::LABEL))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.ink)
@@ -197,13 +202,10 @@ pub fn render_confirm_pill(
         )
         .child(
             div()
+                .flex_shrink_0()
                 .text_size(px(typography::CALLOUT))
                 .text_color(palette.ink2)
-                .child(if state.hovered {
-                    "paused".to_string()
-                } else {
-                    format!("in {secs_int} s")
-                }),
+                .child(format!("in {secs_int} s")),
         )
         // 0.5x18 hairline divider
         .child(div().w(px(0.5)).h(px(18.0)).bg(palette.hairline_strong))
@@ -213,14 +215,14 @@ pub fn render_confirm_pill(
                 .id("confirm-cancel-btn")
                 .cursor_pointer()
                 .h(px(22.0))
-                .px(px(10.0))
+                .px(px(9.0))
                 .rounded_full()
                 .bg(palette.ink.opacity(0.07))
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_size(px(typography::LABEL))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.ink)
                 .on_click(move |_ev, window, cx| on_cancel(window, cx))
                 .child("Cancel"),
@@ -231,7 +233,7 @@ pub fn render_confirm_pill(
                 .id("confirm-now-btn")
                 .cursor_pointer()
                 .h(px(22.0))
-                .px(px(8.0))
+                .px(px(9.0))
                 .flex()
                 .items_center()
                 .justify_center()
