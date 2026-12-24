@@ -1,0 +1,8 @@
+[package]
+name = "freefall-gpui-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gpui.workspace = true
+freefall-gpui-draw = { path = "../draw" }
