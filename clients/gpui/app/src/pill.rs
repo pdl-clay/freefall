@@ -1,16 +1,22 @@
-//! Confirm Pill matching exact macOS metrics:
-//! height `34pt`, capsule, padding `6`, `22x22` countdown ring (`2.2pt` stroke,
-//! track `ink@0.12` / hover `hold@0.20`, progress `hold`), center integer
-//! `monoStrong`, summary `12pt semibold`, `"in N s"` `12pt`, `0.5x18` divider
-//! (`hairlineStrong`), `Cancel` (`22pt` capsule `ink@0.07`, Esc) and `Now`
-//! (`canopy` text, transparent, NO Return shortcut).
+//! Confirm Pill matching exact macOS metrics (`BuddyViews.swift:197-270` & `BuddyModel.swift:168-221`):
+//! - Height `34pt`, capsule, padding `6`, `22×22` countdown ring (`2.2pt` stroke,
+//!   track `ink@0.12` / hover `hold@0.20`, progress `hold`), center integer `monoStrong`,
+//!   summary `12pt semibold`, `"in N s"` `12pt`, `0.5×18` divider (`hairlineStrong`),
+//!   `Cancel` (`22pt` capsule `ink@0.07`, Esc) and `Now` (`canopy` text, transparent, NO Return shortcut).
+//! - Hover pauses countdown keeping remaining seconds.
+//! - `0.5s` `approveSettle` guard: stray clicks/keys in the first 0.5s cannot approve `Now`.
+//! - Fail-closed: timeout always denies.
 
 use gpui::{
-    BoxShadow, Div, FontWeight, InteractiveElement, ParentElement, PathBuilder,
-    StatefulInteractiveElement, Styled, canvas, div, hsla, point, px,
+    Div, FontWeight, InteractiveElement, LineCap, LineJoin, ParentElement, PathBuilder, PathStyle,
+    StatefulInteractiveElement, StrokeOptions, Styled, canvas, div, point, px,
 };
 
-use crate::theme::{Palette, space, typography};
+use crate::theme::{Palette, floating_shadows, space, typography};
+
+/// Minimum seconds after pill appearance before `Now` approval is accepted
+/// (`BuddyModel.approveSettle = 0.5`).
+pub const APPROVE_SETTLE_SECS: f32 = 0.5;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ConfirmOutcome {
@@ -22,20 +28,24 @@ pub enum ConfirmOutcome {
 
 #[derive(Clone, Debug)]
 pub struct ConfirmPillState {
+    pub id: String,
     pub summary: String,
     pub total_secs: f32,
     pub remaining_secs: f32,
+    pub shown_secs: f32,
     pub hovered: bool,
     pub outcome: ConfirmOutcome,
 }
 
 impl ConfirmPillState {
-    pub fn new(summary: impl Into<String>, total_secs: f32) -> Self {
+    pub fn new(id: impl Into<String>, summary: impl Into<String>, total_secs: f32) -> Self {
         let total = total_secs.max(1.0);
         Self {
+            id: id.into(),
             summary: summary.into(),
             total_secs: total,
             remaining_secs: total,
+            shown_secs: 0.0,
             hovered: false,
             outcome: ConfirmOutcome::Pending,
         }
@@ -48,39 +58,51 @@ impl ConfirmPillState {
 
     /// Advance countdown when not hovered. Fails closed (`TimedOut`) at zero.
     pub fn tick(&mut self, dt_secs: f32) {
-        if self.outcome != ConfirmOutcome::Pending || self.hovered {
+        if self.outcome != ConfirmOutcome::Pending {
             return;
         }
-        self.remaining_secs = (self.remaining_secs - dt_secs.max(0.0)).max(0.0);
+        let dt = dt_secs.max(0.0);
+        self.shown_secs += dt;
+        if self.hovered {
+            return;
+        }
+        self.remaining_secs = (self.remaining_secs - dt).max(0.0);
         if self.remaining_secs <= 0.0 {
             self.outcome = ConfirmOutcome::TimedOut;
         }
     }
 
-    pub fn confirm(&mut self) {
-        if self.outcome == ConfirmOutcome::Pending {
-            self.outcome = ConfirmOutcome::Confirmed;
+    /// Attempt user approval (`Now`). Refused silently during the first `0.5s` settle window.
+    pub fn try_confirm(&mut self) -> bool {
+        if self.outcome != ConfirmOutcome::Pending || self.shown_secs < APPROVE_SETTLE_SECS {
+            return false;
         }
+        self.outcome = ConfirmOutcome::Confirmed;
+        true
     }
 
+    /// Denial always counts immediately (`Cancel` or `Esc`).
     pub fn deny(&mut self) {
         if self.outcome == ConfirmOutcome::Pending {
             self.outcome = ConfirmOutcome::Denied;
         }
     }
 
-    pub fn reset(&mut self) {
-        self.remaining_secs = self.total_secs;
-        self.hovered = false;
-        self.outcome = ConfirmOutcome::Pending;
-    }
-
     pub fn is_pending(&self) -> bool {
         self.outcome == ConfirmOutcome::Pending
     }
+
+    /// Estimated rendered width for centering under the Drop & Wayland input region.
+    /// Intentionally slightly generous so `Cancel` and `Now` buttons are never clipped
+    /// outside the Wayland `set_input_region` hitbox.
+    pub fn estimated_width(&self) -> f32 {
+        let summary_w = (self.summary.chars().count() as f32 * 8.4).min(244.0);
+        (22.0 + 8.0 + summary_w + 8.0 + 48.0 + 8.0 + 1.0 + 8.0 + 64.0 + 8.0 + 50.0 + 24.0)
+            .clamp(280.0, 510.0)
+    }
 }
 
-/// Render the floating Confirm Pill (34pt capsule).
+/// Render the floating Confirm Pill (`34pt` capsule) matching `ConfirmPill` in `BuddyViews.swift`.
 pub fn render_confirm_pill(
     state: &ConfirmPillState,
     palette: &Palette,
@@ -101,6 +123,7 @@ pub fn render_confirm_pill(
         .relative()
         .w(px(22.0))
         .h(px(22.0))
+        .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
@@ -113,23 +136,32 @@ pub fn render_confirm_pill(
                     let r = 9.9_f32;
                     let segs = 32_usize;
 
-                    // Full track ring
                     let track_pts: Vec<_> = (0..=segs)
                         .map(|i| {
                             let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
                             point(px(cx + r * a.cos()), px(cy + r * a.sin()))
                         })
                         .collect();
-                    let mut track = PathBuilder::stroke(px(2.2));
+                    let mut track = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                        line_width: 2.2,
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Default::default()
+                    }));
                     track.add_polygon(&track_pts, true);
                     if let Ok(p) = track.build() {
                         window.paint_path(p, track_color);
                     }
 
-                    // Active countdown arc starting at 12 o'clock
                     if pct > 0.005 {
                         let arc_segs = ((segs as f32) * pct).ceil().max(2.0) as usize;
-                        let mut arc = PathBuilder::stroke(px(2.2));
+                        let mut arc =
+                            PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                                line_width: 2.2,
+                                line_cap: LineCap::Round,
+                                line_join: LineJoin::Round,
+                                ..Default::default()
+                            }));
                         let start = -std::f32::consts::FRAC_PI_2;
                         let sweep = std::f32::consts::TAU * pct;
                         for i in 0..=arc_segs {
@@ -168,30 +200,16 @@ pub fn render_confirm_pill(
         .flex_row()
         .items_center()
         .gap(px(space::S8))
-        .p(px(6.0))
+        .px(px(6.0))
         .rounded_full()
         .bg(palette.material_tint)
         .border_1()
         .border_color(palette.hairline)
-        .shadow(vec![
-            BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, 0.16),
-                offset: point(px(0.0), px(6.0)),
-                blur_radius: px(9.0),
-                spread_radius: px(0.0),
-                inset: false,
-            },
-            BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, 0.10),
-                offset: point(px(0.0), px(1.0)),
-                blur_radius: px(1.0),
-                spread_radius: px(0.0),
-                inset: false,
-            },
-        ])
+        .shadow(floating_shadows(1.0))
         .child(ring)
         .child(
             div()
+                .max_w(px(240.0))
                 .min_w_0()
                 .whitespace_nowrap()
                 .truncate()
@@ -203,17 +221,25 @@ pub fn render_confirm_pill(
         .child(
             div()
                 .flex_shrink_0()
+                .whitespace_nowrap()
                 .text_size(px(typography::CALLOUT))
                 .text_color(palette.ink2)
                 .child(format!("in {secs_int} s")),
         )
         // 0.5x18 hairline divider
-        .child(div().w(px(0.5)).h(px(18.0)).bg(palette.hairline_strong))
+        .child(
+            div()
+                .w(px(1.0))
+                .h(px(18.0))
+                .flex_shrink_0()
+                .bg(palette.hairline_strong),
+        )
         // Cancel capsule (22pt height, ink@0.07 fill)
         .child(
             div()
                 .id("confirm-cancel-btn")
                 .cursor_pointer()
+                .flex_shrink_0()
                 .h(px(22.0))
                 .px(px(9.0))
                 .rounded_full()
@@ -232,6 +258,7 @@ pub fn render_confirm_pill(
             div()
                 .id("confirm-now-btn")
                 .cursor_pointer()
+                .flex_shrink_0()
                 .h(px(22.0))
                 .px(px(9.0))
                 .flex()

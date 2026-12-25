@@ -1,10 +1,10 @@
 //! Exact port of macOS `app/Sources/FreefallClient/UI/Flight.swift`.
 //!
 //! Plans a quadratic Bezier flight arcing over (up the screen) from `start`
-//! to `end`, with cubic ease-in-out timing, scale pulse, tilt toward travel,
-//! and 12 trailing canopy dots.
+//! to `end`, with cubic ease-in-out timing, scale pulse, tangent-aligned tilt
+//! (±40° max), speed factor (`CursorSpeed`), and 12 trailing canopy dots.
 
-use crate::theme::buddy;
+use crate::theme::{CursorSpeed, buddy};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Flight {
@@ -13,6 +13,7 @@ pub struct Flight {
     pub end: (f32, f32),
     pub duration: f32,
     pub elapsed: f32,
+    pub ripple_on_land: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -24,7 +25,12 @@ pub struct TrailDot {
 }
 
 impl Flight {
-    pub fn plan(start: (f32, f32), end: (f32, f32)) -> Self {
+    pub fn plan(
+        start: (f32, f32),
+        end: (f32, f32),
+        speed: CursorSpeed,
+        ripple_on_land: bool,
+    ) -> Self {
         let dx = end.0 - start.0;
         let dy = end.1 - start.1;
         let d = (dx * dx + dy * dy).sqrt().max(0.001);
@@ -40,7 +46,8 @@ impl Flight {
         }
         let lift = (d * 0.22).min(110.0);
         let control = (mid_x + nx * lift, mid_y + ny * lift);
-        let duration = (d / 900.0).clamp(0.55, 1.20);
+        let base_dur = (d / 900.0).clamp(0.55, 1.20);
+        let duration = base_dur / speed.factor().max(0.1);
 
         Self {
             start,
@@ -48,16 +55,21 @@ impl Flight {
             end,
             duration,
             elapsed: 0.0,
+            ripple_on_land,
         }
     }
 
     pub fn tick(&mut self, dt: f32) -> bool {
-        self.elapsed += dt;
+        self.elapsed += dt.max(0.0);
         self.elapsed >= self.duration
     }
 
     pub fn progress(&self) -> f32 {
         (self.elapsed / self.duration.max(0.001)).clamp(0.0, 1.0)
+    }
+
+    pub fn finished(&self) -> bool {
+        self.elapsed >= self.duration
     }
 
     fn ease_in_out_cubic(u: f32) -> f32 {
@@ -79,14 +91,36 @@ impl Flight {
         )
     }
 
-    pub fn current_pose(&self) -> ((f32, f32), f32) {
+    fn tangent_at_e(&self, e: f32) -> (f32, f32) {
+        let omt = 1.0 - e;
+        (
+            2.0 * omt * (self.control.0 - self.start.0) + 2.0 * e * (self.end.0 - self.control.0),
+            2.0 * omt * (self.control.1 - self.start.1) + 2.0 * e * (self.end.1 - self.control.1),
+        )
+    }
+
+    /// Position, tilt (degrees), and scale matching `Flight.pose(at:)`.
+    pub fn current_pose(&self) -> ((f32, f32), f32, f32) {
         let u = self.progress();
         let e = Self::ease_in_out_cubic(u);
+        let (tx, ty) = self.tangent_at_e(e);
+        // The Drop's tip points up-left (-135 deg) at rest.
+        let mut angle = ty.atan2(tx).to_degrees() + 135.0;
+        while angle > 180.0 {
+            angle -= 360.0;
+        }
+        while angle < -180.0 {
+            angle += 360.0;
+        }
         let w = (std::f32::consts::PI * u).sin();
-        (self.point_at_e(e), 1.0 + 0.12 * w)
+        let tilt = (angle * w).clamp(-buddy::MAX_TILT_DEG, buddy::MAX_TILT_DEG);
+        (self.point_at_e(e), tilt, 1.0 + 0.12 * w)
     }
 
     pub fn trail(&self) -> Vec<TrailDot> {
+        if self.finished() {
+            return Vec::new();
+        }
         let n = buddy::TRAIL_SAMPLES;
         let mut out = Vec::with_capacity(n);
         for i in 1..=n {

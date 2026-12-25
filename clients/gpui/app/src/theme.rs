@@ -1,7 +1,44 @@
 //! Freefall design tokens ported directly from
-//! `origin/main:app/Sources/FreefallClient/UI/Theme.swift`.
+//! `app/Sources/FreefallClient/UI/Theme.swift` and
+//! `app/Sources/FreefallApp/OnboardingStyle.swift`.
 
-use gpui::{Background, Hsla, linear_color_stop, linear_gradient, rgba};
+use gpui::{
+    Background, BoxShadow, Hsla, WindowAppearance, hsla, linear_color_stop, linear_gradient,
+    point, px, rgba,
+};
+use serde::{Deserialize, Serialize};
+
+/// Appearance preference: follows the desktop system appearance by default
+/// (just like macOS `NSAppearance`), with optional Light/Dark override.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppearancePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl AppearancePreference {
+    pub fn resolve(self, window_appearance: WindowAppearance) -> Appearance {
+        match self {
+            Self::Light => Appearance::Light,
+            Self::Dark => Appearance::Dark,
+            Self::System => match window_appearance {
+                WindowAppearance::Dark | WindowAppearance::VibrantDark => Appearance::Dark,
+                WindowAppearance::Light | WindowAppearance::VibrantLight => Appearance::Light,
+            },
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub enum Appearance {
@@ -11,22 +48,8 @@ pub enum Appearance {
 }
 
 impl Appearance {
-    pub fn toggle(self) -> Self {
-        match self {
-            Self::Light => Self::Dark,
-            Self::Dark => Self::Light,
-        }
-    }
-
     pub fn is_dark(self) -> bool {
         matches!(self, Self::Dark)
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Light => "Light",
-            Self::Dark => "Dark",
-        }
     }
 }
 
@@ -39,6 +62,7 @@ pub fn hex(rgb: u32, alpha: f32) -> Hsla {
 /// Light/dark dynamic palette matching `Theme.Palette` in `Theme.swift`.
 #[derive(Copy, Clone, Debug)]
 pub struct Palette {
+    pub is_dark: bool,
     pub canopy: Hsla,
     pub canopy_hi: Hsla,
     pub canopy_deep: Hsla,
@@ -70,6 +94,7 @@ impl Palette {
 
     pub fn light() -> Self {
         Self {
+            is_dark: false,
             canopy: hex(0xFF6233, 1.0),
             canopy_hi: hex(0xFF8F61, 1.0),
             canopy_deep: hex(0xE34A1C, 1.0),
@@ -86,13 +111,14 @@ impl Palette {
             hairline_strong: hex(0x15171C, 0.16),
             surface: hex(0xFFFFFF, 1.0),
             surface_sunken: hex(0xF2F3F5, 1.0),
-            material_tint: hex(0xFFFFFF, 0.72),
+            material_tint: hex(0xFFFFFF, 0.88),
             stratos: hex(0x0E1222, 1.0),
         }
     }
 
     pub fn dark() -> Self {
         Self {
+            is_dark: true,
             canopy: hex(0xFF7246, 1.0),
             canopy_hi: hex(0xFF9C73, 1.0),
             canopy_deep: hex(0xF0582B, 1.0),
@@ -109,7 +135,7 @@ impl Palette {
             hairline_strong: hex(0xFFFFFF, 0.16),
             surface: hex(0x1D1F26, 1.0),
             surface_sunken: hex(0x15171C, 1.0),
-            material_tint: hex(0x1E2028, 0.78),
+            material_tint: hex(0x1E2028, 0.90),
             stratos: hex(0x0E1222, 1.0),
         }
     }
@@ -125,20 +151,12 @@ impl Palette {
         }
     }
 
-    /// GPUI two-stop linear gradient approximating `Theme.Gradient.body(for:)`.
-    /// (GPUI 0.3.0 `linear_gradient` accepts two color stops; angle 135° matches
-    /// SwiftUI `.topLeading -> .bottomTrailing`.)
-    pub fn state_gradient(&self, state: BuddyState) -> Background {
-        let [from, _mid, to] = self.state_gradient_colors(state);
-        linear_gradient(135.0, linear_color_stop(from, 0.0), linear_color_stop(to, 1.0))
-    }
-
-    /// Altitude onboarding gradient: high (cool) to horizon (warm).
-    pub fn altitude_gradient() -> Background {
+    /// Primary button vertical gradient matching `PrimaryButton` in `Components.swift`.
+    pub fn primary_button_gradient(&self, pressed: bool) -> Background {
         linear_gradient(
             180.0,
-            linear_color_stop(hex(0x8DB3EC, 1.0), 0.0),
-            linear_color_stop(hex(0xF4A27C, 1.0), 1.0),
+            linear_color_stop(self.canopy_hi, 0.0),
+            linear_color_stop(if pressed { self.canopy_deep } else { self.canopy }, 1.0),
         )
     }
 
@@ -153,18 +171,140 @@ impl Palette {
     }
 
     /// Soft drop glow colour matching `BuddyView.glow`.
-    pub fn state_glow(&self, state: BuddyState) -> Hsla {
+    pub fn state_glow(&self, state: BuddyState) -> (Hsla, f32, f32) {
         match state {
-            BuddyState::Waiting | BuddyState::Paused => self.hold.opacity(0.45),
-            BuddyState::Error => self.cutaway.opacity(0.40),
-            BuddyState::Working => self.canopy.opacity(0.55),
-            _ => self.canopy.opacity(0.40),
+            BuddyState::Waiting | BuddyState::Paused => (self.hold.opacity(0.45), 7.0, 4.0),
+            BuddyState::Error => (self.cutaway.opacity(0.40), 6.0, 4.0),
+            BuddyState::Working => (self.canopy.opacity(0.55), 10.0, 6.0),
+            _ => (self.canopy.opacity(0.40), 6.0, 4.0),
+        }
+    }
+
+    /// Six-clock colours matching `HistoryView.clockColors`.
+    pub fn clock_colors(&self) -> [Hsla; 6] {
+        [
+            self.ink3,
+            self.ink3.opacity(0.5),
+            self.canopy,
+            self.canopy_hi.opacity(0.6),
+            self.sky,
+            self.sky.opacity(0.45),
+        ]
+    }
+}
+
+/// Exact macOS `FloatingSurface` shadow stack (`Theme.swift:181-182`).
+pub fn floating_shadows(opacity: f32) -> Vec<BoxShadow> {
+    vec![
+        BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, 0.16 * opacity),
+            offset: point(px(0.0), px(6.0)),
+            blur_radius: px(9.0),
+            spread_radius: px(0.0),
+            inset: false,
+        },
+        BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, 0.10 * opacity),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(1.0),
+            spread_radius: px(0.0),
+            inset: false,
+        },
+    ]
+}
+
+/// Window elevation shadows for floating macOS-style windows (Popover, Settings, History, Onboarding).
+pub fn window_shadows() -> Vec<BoxShadow> {
+    vec![
+        BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, 0.24),
+            offset: point(px(0.0), px(10.0)),
+            blur_radius: px(24.0),
+            spread_radius: px(0.0),
+            inset: false,
+        },
+        BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, 0.12),
+            offset: point(px(0.0), px(2.0)),
+            blur_radius: px(4.0),
+            spread_radius: px(0.0),
+            inset: false,
+        },
+    ]
+}
+
+/// WCAG AA Onboarding palette matching `OnboardingStyle.swift`.
+#[derive(Copy, Clone, Debug)]
+pub struct ObPalette {
+    pub is_dark: bool,
+    pub ink: Hsla,
+    pub ink2: Hsla,
+    pub surface: Hsla,
+    pub card: Hsla,
+    pub card_on: Hsla,
+    pub action: Hsla,
+    pub action_text: Hsla,
+    pub accent_text: Hsla,
+    pub ok: Hsla,
+    pub line: Hsla,
+    pub hero_ink: Hsla,
+}
+
+impl ObPalette {
+    pub fn for_appearance(appearance: Appearance) -> Self {
+        if appearance.is_dark() {
+            Self {
+                is_dark: true,
+                ink: hex(0xF3F4F7, 1.0),
+                ink2: hex(0xB4B9C4, 1.0),
+                surface: hex(0x17191F, 1.0),
+                card: hex(0x22252D, 1.0),
+                card_on: hex(0x3A2620, 1.0),
+                action: hex(0xC93C12, 1.0),
+                action_text: hex(0xFFFFFF, 1.0),
+                accent_text: hex(0xFF9A78, 1.0),
+                ok: hex(0x4FD39A, 1.0),
+                line: hex(0x3A3E48, 1.0),
+                hero_ink: hex(0xFFFFFF, 1.0),
+            }
+        } else {
+            Self {
+                is_dark: false,
+                ink: hex(0x15171C, 1.0),
+                ink2: hex(0x50555F, 1.0),
+                surface: hex(0xFFFFFF, 1.0),
+                card: hex(0xF6F7F9, 1.0),
+                card_on: hex(0xFFF3EE, 1.0),
+                action: hex(0xC93C12, 1.0),
+                action_text: hex(0xFFFFFF, 1.0),
+                accent_text: hex(0xB33A10, 1.0),
+                ok: hex(0x137A50, 1.0),
+                line: hex(0xD5D8DE, 1.0),
+                hero_ink: hex(0x15171C, 1.0),
+            }
+        }
+    }
+
+    pub fn sky_gradient(&self) -> Background {
+        if self.is_dark {
+            linear_gradient(
+                180.0,
+                linear_color_stop(hex(0x121A33, 1.0), 0.0),
+                linear_color_stop(hex(0x5A3542, 1.0), 1.0),
+            )
+        } else {
+            linear_gradient(
+                180.0,
+                linear_color_stop(hex(0xA9C6F2, 1.0), 0.0),
+                linear_color_stop(hex(0xF6BE9E, 1.0), 1.0),
+            )
         }
     }
 }
 
 /// What the Drop shows. One mapping from protocol labels, in one place.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum BuddyState {
     #[default]
     Idle,
@@ -178,17 +318,6 @@ pub enum BuddyState {
 }
 
 impl BuddyState {
-    pub const ALL: [Self; 8] = [
-        Self::Idle,
-        Self::Listening,
-        Self::Thinking,
-        Self::Working,
-        Self::Waiting,
-        Self::Paused,
-        Self::Error,
-        Self::Done,
-    ];
-
     pub fn from_label(label: &str) -> Self {
         match label {
             "Listening" => Self::Listening,
@@ -214,14 +343,143 @@ impl BuddyState {
             Self::Done => "Done",
         }
     }
+}
 
-    pub fn uses_canopy(self) -> bool {
-        !matches!(self, Self::Waiting | Self::Paused | Self::Error)
+/// Exact macOS `InputMode` (`Protocol.swift` + `Components.swift`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InputMode {
+    DryRun,
+    #[default]
+    Background,
+    Drive,
+    Guide,
+}
+
+impl InputMode {
+    pub const ALL: [Self; 4] = [Self::DryRun, Self::Background, Self::Drive, Self::Guide];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DryRun => "dry-run",
+            Self::Background => "background",
+            Self::Drive => "drive",
+            Self::Guide => "guide",
+        }
     }
 
-    pub fn next(self) -> Self {
-        let idx = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
-        Self::ALL[(idx + 1) % Self::ALL.len()]
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::DryRun => "Dry-run",
+            Self::Background => "Background",
+            Self::Drive => "Drive",
+            Self::Guide => "Guide",
+        }
+    }
+
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::DryRun => "Shows what it would do. Nothing is clicked.",
+            Self::Background => "Acts in your apps while you keep working. Your pointer stays put.",
+            Self::Drive => "Uses your real mouse and keyboard. Move to take over.",
+            Self::Guide => "Explains, points and draws. You do the clicking; it never acts.",
+        }
+    }
+}
+
+/// Exact macOS `CaptureMode` (`SettingsView.swift` + `Disclosure.swift`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureMode {
+    #[default]
+    Screen,
+    App,
+}
+
+impl CaptureMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Screen => "screen",
+            Self::App => "app",
+        }
+    }
+}
+
+/// Exact macOS `Theme.Buddy.Speed` (`Theme.swift:101`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CursorSpeed {
+    Slow,
+    #[default]
+    Normal,
+    Fast,
+}
+
+impl CursorSpeed {
+    pub const ALL: [Self; 3] = [Self::Slow, Self::Normal, Self::Fast];
+
+    pub fn factor(self) -> f32 {
+        match self {
+            Self::Slow => 0.65,
+            Self::Normal => 1.0,
+            Self::Fast => 1.6,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Slow => "Slow",
+            Self::Normal => "Normal",
+            Self::Fast => "Fast",
+        }
+    }
+}
+
+/// Exact macOS `PointerTolerance` (`SettingsView.swift:146`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PointerTolerance {
+    Careful,
+    #[default]
+    Standard,
+    Loose,
+}
+
+impl PointerTolerance {
+    pub const ALL: [Self; 3] = [Self::Careful, Self::Standard, Self::Loose];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Careful => "Careful",
+            Self::Standard => "Standard",
+            Self::Loose => "Loose",
+        }
+    }
+
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::Careful => "Stops on the slightest pointer nudge.",
+            Self::Standard => "Stops when you move the pointer deliberately.",
+            Self::Loose => "Ignores small accidental bumps on the trackpad.",
+        }
+    }
+}
+
+/// Exact macOS `SpeechSettings.Engine` (`SettingsView.swift:404`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeechEngineKind {
+    #[default]
+    System,
+    Openai,
+}
+
+impl SpeechEngineKind {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::System => "On this computer",
+            Self::Openai => "OpenAI (cloud)",
+        }
     }
 }
 
@@ -247,7 +505,7 @@ pub mod radius {
     pub const FIELD: f32 = 8.0;
     pub const BUTTON: f32 = 7.0;
     pub const SEGMENT: f32 = 7.0;
-    pub const KEYCAP: f32 = 8.0;
+    pub const KEYCAP: f32 = 5.0;
 }
 
 /// Spacing scale matching `Theme.Space`.
@@ -271,15 +529,6 @@ pub mod duration {
     pub const SLOW_SECS: f32 = 0.40;
 }
 
-/// Spring timing specs `(response, damping_fraction)` matching `Theme.Motion`.
-pub mod motion {
-    pub const SNAPPY: (f32, f32) = (0.28, 0.82);
-    pub const BUDDY: (f32, f32) = (0.42, 0.72);
-    pub const SOFT: (f32, f32) = (0.55, 0.90);
-    pub const POP: (f32, f32) = (0.32, 0.60);
-    pub const REDUCED_EASE_OUT_SECS: f32 = 0.20;
-}
-
 /// Companion geometry & flight timing matching `Theme.Buddy`.
 pub mod buddy {
     pub const SIZE: f32 = 28.0;
@@ -298,5 +547,4 @@ pub mod buddy {
     /// Type-on speech bubble character reveal cadence.
     pub const BUBBLE_REVEAL_PER_CHAR_SECS: f32 = 0.022;
     pub const BUBBLE_REVEAL_CAP_SECS: f32 = 0.900;
-    pub const BUBBLE_FADE_OUT_SECS: f32 = 0.350;
 }
